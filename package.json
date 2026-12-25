@@ -1,0 +1,19 @@
+{
+  "name": "light-wars-ar",
+  "version": "1.0.0",
+  "description": "Cross-platform AR Laser Tag multiplayer game (Android APK, iOS PWA, Desktop Web)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "apk:init": "cap add android",
+    "apk:sync": "cap sync android",
+    "apk:open": "cap open android"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@capacitor/android": "^6.0.0",
+    "@capacitor/cli": "^6.0.0",
+    "@capacitor/core": "^6.0.0"
+  },
+  "license": "MIT"
+}

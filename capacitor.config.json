@@ -1,0 +1,22 @@
+{
+  "appId": "uz.lightwars.ar",
+  "appName": "Light Wars AR",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 1200,
+      "backgroundColor": "#050914",
+      "showSpinner": false
+    }
+  }
+}
