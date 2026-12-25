@@ -2355,17 +2355,14 @@ ish <html lang="uz">
       let cameraStream = null, cameraActive = false, gyroEnabled = false, baseAlpha = null;
       let arLockedPeer = null, arLockedAlly = false, arLockRatio = 0, arScanTimer = 0;
       let personModel = null, personModelLoading = false, personModelFailed = false;
-      let arAiStatus = "TEZ TANA REJIMI";
+      let arAiStatus = "AI yuklanmoqda...";
       let arAiPersons = [];
       let arPersons = [];
       let arDetectBusy = false;
-      let arSkinTimer = 0;
       let arCrosshairPerson = null;
-      const aiCanvas = document.createElement("canvas"); aiCanvas.width = 256; aiCanvas.height = 144;
+      let arLastSeenTime = 0;
+      const aiCanvas = document.createElement("canvas"); aiCanvas.width = 320; aiCanvas.height = 180;
       const aiCtx = aiCanvas.getContext("2d", { willReadFrequently: false });
-      const skinCanvas = document.createElement("canvas"); skinCanvas.width = 48; skinCanvas.height = 36;
-      const skinCtx = skinCanvas.getContext("2d", { willReadFrequently: true });
-      let arBodyParts = [];
       let yaw = 0, pitch = 0, posX = 0, posZ = 0, swayYaw = 0, swayPitch = 0;
       let inspectYaw = -Math.PI / 2, inspectPitch = 0.08, inspectDragging = false, lastInsX = 0, lastInsY = 0;
       let lastPX = 0, lastPY = 0, pointerDragging = false, joyId = null, joyX = 0, joyY = 0;
@@ -2713,7 +2710,7 @@ ish <html lang="uz">
         if (personModel) return personModel;
         if (personModelLoading || personModelFailed) return null;
         personModelLoading = true;
-        arAiStatus = "TANA TAYYOR • AI yuklanmoqda";
+        arAiStatus = "AI yuklanmoqda...";
         try {
           if (!window.tf) await loadExternalScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js");
           if (window.tf && tf.setBackend) {
@@ -2721,13 +2718,13 @@ ish <html lang="uz">
           }
           if (!window.cocoSsd) await loadExternalScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
           personModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
-          arAiStatus = "AI + TANA TAYYOR";
+          arAiStatus = "AI TAYYOR • 0 ODAM";
           personModelLoading = false;
           return personModel;
         } catch (e) {
           personModelLoading = false;
           personModelFailed = true;
-          arAiStatus = "TANA + RANG (TEZ)";
+          arAiStatus = "AI yuklanmadi (internet kerak)";
           return null;
         }
       }
@@ -2779,103 +2776,21 @@ ish <html lang="uz">
         }
         return { peer: bestEnemy, ally: false, ratio: bestEnemyRatio, fallbackEnemy };
       }
-      function detectBodyPartsFast() {
-        if (!cameraActive || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
-          arBodyParts = []; return;
-        }
-        const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
-        const gw = 48, gh = 36;
-        skinCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, gw, gh);
-        const d = skinCtx.getImageData(0, 0, gw, gh).data;
-        const mask = new Uint8Array(gw * gh);
-        for (let i = 0; i < gw * gh; i++) {
-          const idx = i * 4;
-          const r = d[idx], g = d[idx + 1], b = d[idx + 2];
-          const Y = 0.299 * r + 0.587 * g + 0.114 * b;
-          const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-          const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-          if (Y > 38 && Y < 248 && Cb >= 76 && Cb <= 128 && Cr >= 132 && Cr <= 176 && r > b + 12 && r >= g - 10) {
-            mask[i] = 1;
-          }
-        }
-        const visited = new Uint8Array(gw * gh);
-        const clusters = [];
-        const queue = new Int16Array(gw * gh);
-        for (let y = 0; y < gh; y++) {
-          for (let x = 0; x < gw; x++) {
-            const start = y * gw + x;
-            if (!mask[start] || visited[start]) continue;
-            let qh = 0, qt = 0;
-            queue[qt++] = start; visited[start] = 1;
-            let minX = x, maxX = x, minY = y, maxY = y, cnt = 0;
-            while (qh < qt) {
-              const cur = queue[qh++];
-              const cx0 = cur % gw, cy0 = (cur - cx0) / gw;
-              cnt++;
-              if (cx0 < minX) minX = cx0; if (cx0 > maxX) maxX = cx0;
-              if (cy0 < minY) minY = cy0; if (cy0 > maxY) maxY = cy0;
-              for (let dy = -1; dy <= 1; dy++) {
-                const ny = cy0 + dy; if (ny < 0 || ny >= gh) continue;
-                for (let dx = -1; dx <= 1; dx++) {
-                  const nx = cx0 + dx; if (nx < 0 || nx >= gw) continue;
-                  const ni = ny * gw + nx;
-                  if (mask[ni] && !visited[ni]) { visited[ni] = 1; queue[qt++] = ni; }
-                }
-              }
-            }
-            // Minimal 6 piksel: bitta qo'l, barmoq, yuz, oyoq yoki yelkani ham darhol oladi
-            if (cnt >= 6) {
-              const bx = (minX / gw) * vw;
-              const by = (minY / gh) * vh;
-              const bw = ((maxX - minX + 1) / gw) * vw;
-              const bh = ((maxY - minY + 1) / gh) * vh;
-              clusters.push({ bx, by, bw, bh, cnt });
-            }
-          }
-        }
-        clusters.sort((a, b) => b.cnt - a.cnt);
-        const top = clusters.slice(0, 4);
-        arBodyParts = top.map((cl) => {
-          const s = mapVideoBoxToScreen([cl.bx, cl.by, cl.bw, cl.bh], vw, vh);
-          const match = matchTorsoToPeers(cl.bx, cl.by, cl.bw, cl.bh);
-          const conf = Math.min(0.99, 0.55 + (cl.cnt / 180) * 0.44);
-          return {
-            x: s.x, y: s.y, w: s.w, h: s.h,
-            aiScore: conf,
-            peer: match.peer, ally: match.ally, ratio: match.ratio,
-            fallbackEnemy: match.fallbackEnemy,
-            kind: "body",
-            inCross: false,
-          };
-        });
-      }
-
-      function mergeArTargets() {
-        const merged = arAiPersons.slice();
-        for (const bp of arBodyParts) {
-          // Agar qo'l/tana AI odam ramkasining ichida bo'lsa dublikat chizmaymiz
-          const bcx = bp.x + bp.w * 0.5, bcy = bp.y + bp.h * 0.5;
-          const insideAi = arAiPersons.some((ap) => bcx >= ap.x - 10 && bcx <= ap.x + ap.w + 10 && bcy >= ap.y - 10 && bcy <= ap.y + ap.h + 10);
-          if (!insideAi) merged.push(bp);
-        }
+      function updateArCrosshair() {
         const cx = W * 0.5, cy = H * 0.5;
         let foundCross = null;
-        for (const item of merged) {
-          const pad = 22;
+        for (const item of arPersons) {
+          const pad = 10;
           item.inCross = cx >= item.x - pad && cx <= item.x + item.w + pad && cy >= item.y - pad && cy <= item.y + item.h + pad;
-          if (item.inCross) {
-            if (!foundCross || (item.kind === "person" && foundCross.kind !== "person") || (item.kind === foundCross.kind && item.aiScore > foundCross.aiScore)) {
-              foundCross = item;
-            }
+          if (item.inCross && (!foundCross || item.aiScore > foundCross.aiScore)) {
+            foundCross = item;
           }
         }
-        arPersons = merged;
         arCrosshairPerson = foundCross;
-        const aiN = arAiPersons.length, bpN = merged.length - aiN;
-        if (aiN > 0 || bpN > 0) {
-          arAiStatus = aiN > 0 ? `ODAM: ${aiN}${bpN ? ` • TANA: ${bpN}` : ""}` : `QO'L / TANA: ${bpN}`;
+        if (arPersons.length > 0) {
+          arAiStatus = `AI: ${arPersons.length} ODAM`;
         } else {
-          arAiStatus = personModel ? "AI + TANA TAYYOR" : (personModelFailed ? "TANA + RANG (TEZ)" : "TANA TAYYOR • AI yuklanmoqda");
+          arAiStatus = personModel ? "AI TAYYOR • 0 ODAM" : (personModelFailed ? "AI yuklanmadi (internet kerak)" : "AI yuklanmoqda...");
         }
         if (gameMode === "multi") {
           if (foundCross && foundCross.ally) {
@@ -2895,24 +2810,35 @@ ish <html lang="uz">
         arDetectBusy = true;
         try {
           const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
-          // 256x144 kichraytirilgan kadr: telefonda 5-10 marta tezroq ishlaydi!
+          // 320x180: MobileNet uchun optimal o'lcham — tez va faqat HAQIQIY odamni oladi!
           aiCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, aiCanvas.width, aiCanvas.height);
-          const preds = await personModel.detect(aiCanvas, 6, 0.24);
+          const preds = await personModel.detect(aiCanvas, 6, 0.42);
           const sxFactor = vw / aiCanvas.width, syFactor = vh / aiCanvas.height;
-          arAiPersons = preds.filter((p) => p.class === "person").map((p) => {
-            const vb = [p.bbox[0] * sxFactor, p.bbox[1] * syFactor, p.bbox[2] * sxFactor, p.bbox[3] * syFactor];
-            const s = mapVideoBoxToScreen(vb, vw, vh);
-            const match = matchTorsoToPeers(vb[0], vb[1], vb[2], vb[3]);
-            return {
-              x: s.x, y: s.y, w: s.w, h: s.h,
-              aiScore: p.score || 0.5,
-              peer: match.peer, ally: match.ally, ratio: match.ratio,
-              fallbackEnemy: match.fallbackEnemy,
-              kind: "person",
-              inCross: false,
-            };
-          });
-          mergeArTargets();
+          const fresh = preds
+            .filter((p) => p.class === "person" && p.score >= 0.42)
+            .map((p) => {
+              const vb = [p.bbox[0] * sxFactor, p.bbox[1] * syFactor, p.bbox[2] * sxFactor, p.bbox[3] * syFactor];
+              const s = mapVideoBoxToScreen(vb, vw, vh);
+              const match = matchTorsoToPeers(vb[0], vb[1], vb[2], vb[3]);
+              return {
+                x: s.x, y: s.y, w: s.w, h: s.h,
+                aiScore: p.score || 0.5,
+                peer: match.peer, ally: match.ally, ratio: match.ratio,
+                fallbackEnemy: match.fallbackEnemy,
+                kind: "person",
+                inCross: false,
+              };
+            });
+          const nowMs = performance.now();
+          if (fresh.length > 0) {
+            arAiPersons = fresh;
+            arPersons = fresh;
+            arLastSeenTime = nowMs;
+          } else if (nowMs - arLastSeenTime > 380) {
+            arAiPersons = [];
+            arPersons = [];
+          }
+          updateArCrosshair();
         } catch (e) {
         } finally {
           arDetectBusy = false;
@@ -2935,7 +2861,7 @@ ish <html lang="uz">
       function stopCamera() {
         if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; }
         videoEl.srcObject = null; videoEl.classList.remove("active"); cameraActive = false;
-        arAiPersons = []; arBodyParts = []; arPersons = []; arCrosshairPerson = null; arLockedPeer = null; arLockedAlly = false;
+        arAiPersons = []; arPersons = []; arCrosshairPerson = null; arLockedPeer = null; arLockedAlly = false;
         document.getElementById("cam-toggle-btn").classList.remove("active");
       }
       function onOrient(e) {
@@ -3184,30 +3110,30 @@ ish <html lang="uz">
               hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
               hitTimer = 0.18; hitCrit = true; score += 50;
               audio.hit(true, false); vibrate(50);
-              spawnShockwave(hitPt, arCrosshairPerson.kind === "body" ? "#ffbe42" : "#ff3b6b", 2.4, 0.3);
-              addFloat(W * 0.5, H * 0.42, `${arCrosshairPerson.kind === "body" ? "TANA" : "ODAM"} -${st.dmg} (+50)`, "#ffbe42", 18);
+              spawnShockwave(hitPt, "#ff3b6b", 2.4, 0.3);
+              addFloat(W * 0.5, H * 0.42, `ODAM -${st.dmg} (+50)`, "#ffbe42", 18);
             }
           } else {
             let bestP = null, bestD = Infinity, allyHit = false, src = "virtual";
             const arCamOnly = cameraActive && backdropMode === "camera";
             if (arCamOnly) {
-              // Haqiqiy AR kamera rejimi: AI odam + tezkor tana/qo'l aniqlash + kiyim rangi zaxira
+              // Haqiqiy AR kamera rejimi: FAQAT AI tasdiqlagan haqiqiy odam (devor/mebel nishon bo'lmaydi)
               if (pel === 0 && videoEl.readyState >= 2) {
-                if (arCrosshairPerson) {
+                if (personModel && arCrosshairPerson) {
                   if (arCrosshairPerson.ally) {
                     allyHit = true;
                   } else if (arCrosshairPerson.peer) {
-                    bestP = arCrosshairPerson.peer; src = arCrosshairPerson.kind === "body" ? "body_color" : "ai_person_color";
+                    bestP = arCrosshairPerson.peer; src = "ai_person_color";
                     hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
                   } else if (arCrosshairPerson.fallbackEnemy) {
-                    bestP = arCrosshairPerson.fallbackEnemy; src = arCrosshairPerson.kind === "body" ? "body_hit" : "ai_person";
+                    bestP = arCrosshairPerson.fallbackEnemy; src = "ai_person";
                     hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
                   } else {
                     hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
                     hitTimer = 0.14; audio.hit(false, false); vibrate(35);
-                    addFloat(W * 0.5, H * 0.42, arCrosshairPerson.kind === "body" ? "TANA URILDI" : "ODAM URILDI", "#48e5ff", 15);
+                    addFloat(W * 0.5, H * 0.42, "ODAM URILDI", "#48e5ff", 15);
                   }
-                } else {
+                } else if (personModelFailed) {
                   const det = detectCameraTarget();
                   arLockedPeer = det.peer; arLockedAlly = det.ally; arLockRatio = det.ratio;
                   if (det.ally) allyHit = true;
@@ -3358,16 +3284,10 @@ ish <html lang="uz">
             fxCtx.beginPath(); fxCtx.moveTo(0, -8); fxCtx.lineTo(6, 5); fxCtx.lineTo(-6, 5); fxCtx.closePath(); fxCtx.fill(); fxCtx.restore();
           }
         }
-        // Tezkor Dual-Engine: 60 FPS tana/qo'l aniqlash + WebGL AI odam aniqlash
+        // Tezkor AI: FAQAT haqiqiy odam (devor, stol, eshik nishonga olinmaydi!)
         if (cameraActive && backdropMode === "camera") {
-          arSkinTimer -= dt;
-          if (arSkinTimer <= 0) {
-            arSkinTimer = 0.032; // ~30 FPS, kechikishsiz (<0.3 ms)
-            detectBodyPartsFast();
-            mergeArTargets();
-          }
           if (personModel && !arDetectBusy) {
-            runPersonDetection(); // 0 kutish: tayyor bo'lishi bilan darrov keyingi kadrni oladi
+            runPersonDetection(); // 320x180 WebGL GPU, kutishsiz uzluksiz
           }
           // AI holat yozuvi (ekran tepa markazidan biroz pastda)
           fxCtx.save();
@@ -3380,10 +3300,9 @@ ish <html lang="uz">
           fxCtx.fillText(arAiStatus, cx, 77);
           fxCtx.restore();
 
-          // Har bir topilgan odam yoki qo'l/tana a'zosi atrofiga taktik ramka chizish
+          // Har bir topilgan HAQIQIY odam atrofiga taktik ramka chizish
           for (const pr of arPersons) {
-            const isBody = pr.kind === "body";
-            const boxCol = pr.ally ? "#34f5a4" : (pr.inCross ? "#ff3b6b" : (pr.peer ? "#ff6b6b" : (isBody ? "#ffbe42" : "#48e5ff")));
+            const boxCol = pr.ally ? "#34f5a4" : (pr.inCross ? "#ff3b6b" : (pr.peer ? "#ff6b6b" : "#48e5ff"));
             const cLen = Math.max(12, Math.min(28, Math.min(pr.w, pr.h) * 0.25));
             fxCtx.save();
             fxCtx.strokeStyle = boxCol;
@@ -3403,7 +3322,7 @@ ish <html lang="uz">
               ? `DO'ST: ${pr.peer ? pr.peer.name : ""}`
               : pr.peer
                 ? `NISHON: ${pr.peer.name}`
-                : (gameMode === "multi" && pr.fallbackEnemy ? `NISHON: ${pr.fallbackEnemy.name}` : (isBody ? `QO'L / TANA • ${pct}%` : `ODAM • ${pct}%`));
+                : (gameMode === "multi" && pr.fallbackEnemy ? `NISHON: ${pr.fallbackEnemy.name}` : `ODAM • ${pct}%`);
             fxCtx.font = "bold 11px Bahnschrift,sans-serif"; fxCtx.textAlign = "center";
             const lw = fxCtx.measureText(label).width + 14;
             const ly = Math.max(92, pr.y - 6);
