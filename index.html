@@ -2361,7 +2361,10 @@ ish <html lang="uz">
       let arDetectBusy = false;
       let arCrosshairPerson = null;
       let arLastSeenTime = 0;
-      const aiCanvas = document.createElement("canvas"); aiCanvas.width = 320; aiCanvas.height = 180;
+      let arPassIdx = 0;
+      let arFullCache = [];
+      let arZoomCache = [];
+      const aiCanvas = document.createElement("canvas"); aiCanvas.width = 320; aiCanvas.height = 240;
       const aiCtx = aiCanvas.getContext("2d", { willReadFrequently: false });
       let yaw = 0, pitch = 0, posX = 0, posZ = 0, swayYaw = 0, swayPitch = 0;
       let inspectYaw = -Math.PI / 2, inspectPitch = 0.08, inspectDragging = false, lastInsX = 0, lastInsY = 0;
@@ -2717,7 +2720,11 @@ ish <html lang="uz">
             try { await tf.setBackend("webgl"); await tf.ready(); } catch (e) {}
           }
           if (!window.cocoSsd) await loadExternalScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
-          personModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+          try {
+            personModel = await window.cocoSsd.load({ base: "mobilenet_v2" });
+          } catch (innerErr) {
+            personModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+          }
           arAiStatus = "AI TAYYOR • 0 ODAM";
           personModelLoading = false;
           return personModel;
@@ -2805,19 +2812,52 @@ ish <html lang="uz">
         }
       }
 
+      function boxIoU(a, b) {
+        const ix1 = Math.max(a.x, b.x), iy1 = Math.max(a.y, b.y);
+        const ix2 = Math.min(a.x + a.w, b.x + b.w), iy2 = Math.min(a.y + a.h, b.y + b.h);
+        const iw = Math.max(0, ix2 - ix1), ih = Math.max(0, iy2 - iy1);
+        const inter = iw * ih;
+        if (inter <= 0) return 0;
+        return inter / (a.w * a.h + b.w * b.h - inter);
+      }
+      function nmsBoxes(boxes) {
+        const sorted = boxes.slice().sort((a, b) => b.aiScore - a.aiScore);
+        const kept = [];
+        for (const box of sorted) {
+          if (!kept.some((k) => boxIoU(k, box) > 0.4)) kept.push(box);
+        }
+        return kept;
+      }
+
       async function runPersonDetection() {
         if (!personModel || arDetectBusy || !cameraActive || videoEl.readyState < 2 || !videoEl.videoWidth) return;
         arDetectBusy = true;
         try {
           const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
-          // 320x180: MobileNet uchun optimal o'lcham — tez va faqat HAQIQIY odamni oladi!
-          aiCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, aiCanvas.width, aiCanvas.height);
-          const preds = await personModel.detect(aiCanvas, 6, 0.42);
-          const sxFactor = vw / aiCanvas.width, syFactor = vh / aiCanvas.height;
-          const fresh = preds
-            .filter((p) => p.class === "person" && p.score >= 0.42)
+          const isZoomPass = (arPassIdx % 2 === 1);
+          arPassIdx++;
+
+          let srcX = 0, srcY = 0, srcW = vw, srcH = vh;
+          if (isZoomPass) {
+            // Markaziy 55% yaqinlashtirilgan kadr: devor chetidan mo'ralagan yoki uzoqdagi odamni 2x aniqroq ushlaydi
+            srcW = Math.round(vw * 0.55);
+            srcH = Math.round(vh * 0.55);
+            srcX = Math.round((vw - srcW) * 0.5);
+            srcY = Math.round((vh - srcH) * 0.5);
+          }
+
+          aiCtx.drawImage(videoEl, srcX, srcY, srcW, srcH, 0, 0, aiCanvas.width, aiCanvas.height);
+          const preds = await personModel.detect(aiCanvas, 8, 0.30);
+          const sxFactor = srcW / aiCanvas.width, syFactor = srcH / aiCanvas.height;
+          const passBoxes = preds
+            .filter((p) => p.class === "person" && p.score >= 0.30)
             .map((p) => {
-              const vb = [p.bbox[0] * sxFactor, p.bbox[1] * syFactor, p.bbox[2] * sxFactor, p.bbox[3] * syFactor];
+              const vb = [
+                srcX + p.bbox[0] * sxFactor,
+                srcY + p.bbox[1] * syFactor,
+                p.bbox[2] * sxFactor,
+                p.bbox[3] * syFactor,
+              ];
               const s = mapVideoBoxToScreen(vb, vw, vh);
               const match = matchTorsoToPeers(vb[0], vb[1], vb[2], vb[3]);
               return {
@@ -2828,13 +2868,19 @@ ish <html lang="uz">
                 kind: "person",
                 inCross: false,
               };
-            });
+            })
+            .filter((b) => b.w >= 14 && b.h >= 14);
+
+          if (isZoomPass) arZoomCache = passBoxes;
+          else arFullCache = passBoxes;
+
+          const combined = nmsBoxes(arFullCache.concat(arZoomCache));
           const nowMs = performance.now();
-          if (fresh.length > 0) {
-            arAiPersons = fresh;
-            arPersons = fresh;
+          if (combined.length > 0) {
+            arAiPersons = combined;
+            arPersons = combined;
             arLastSeenTime = nowMs;
-          } else if (nowMs - arLastSeenTime > 380) {
+          } else if (nowMs - arLastSeenTime > 500) {
             arAiPersons = [];
             arPersons = [];
           }
@@ -2861,7 +2907,7 @@ ish <html lang="uz">
       function stopCamera() {
         if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; }
         videoEl.srcObject = null; videoEl.classList.remove("active"); cameraActive = false;
-        arAiPersons = []; arPersons = []; arCrosshairPerson = null; arLockedPeer = null; arLockedAlly = false;
+        arAiPersons = []; arFullCache = []; arZoomCache = []; arPersons = []; arCrosshairPerson = null; arLockedPeer = null; arLockedAlly = false;
         document.getElementById("cam-toggle-btn").classList.remove("active");
       }
       function onOrient(e) {
