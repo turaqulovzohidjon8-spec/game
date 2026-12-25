@@ -1,0 +1,48 @@
+{
+  "id": "./index.html",
+  "name": "Light Wars AR — Tactical Laser Tag",
+  "short_name": "Light Wars AR",
+  "description": "Android, iPhone va kompyuterda ishlaydigan ko'p o'yinchili AR lazer teg o'yini.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "any",
+  "background_color": "#0e1216",
+  "theme_color": "#0e1216",
+  "prefer_related_applications": false,
+  "categories": ["games", "action", "entertainment"],
+  "lang": "uz",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
