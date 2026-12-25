@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Light Wars AR</string>
+    <string name="title_activity_main">Light Wars AR</string>
+    <string name="package_name">uz.lightwars.ar</string>
+    <string name="custom_url_scheme">uz.lightwars.ar</string>
+</resources>
