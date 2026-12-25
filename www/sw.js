@@ -1,4 +1,4 @@
-const CACHE_NAME = "light-wars-ar-v26";
+const CACHE_NAME = "light-wars-ar-v28";
 const ASSETS = [
   "./",
   "./index.html",

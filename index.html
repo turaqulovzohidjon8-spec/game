@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-ish <html lang="uz">
+<html lang="uz">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
@@ -9,8 +9,8 @@ ish <html lang="uz">
   <meta name="apple-mobile-web-app-title" content="Light Wars AR" />
   <meta name="mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="icon" type="image/png" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-512.png" />
   <title>Light Wars AR</title>
   <style>
     :root {
@@ -46,8 +46,13 @@ ish <html lang="uz">
     }
     #loading-screen.done { opacity: 0; visibility: hidden; pointer-events: none; }
     .ld-badge {
-      width: 92px; height: 92px; margin-bottom: 18px; position: relative;
+      width: 112px; height: 112px; margin-bottom: 18px; position: relative;
       display: flex; align-items: center; justify-content: center;
+    }
+    .ld-logo {
+      position: relative; z-index: 2; width: 78px; height: 78px; border-radius: 18px;
+      object-fit: cover; box-shadow: 0 0 28px rgba(72,229,255,0.45), 0 8px 24px rgba(0,0,0,0.6);
+      border: 1px solid rgba(255,255,255,0.18);
     }
     .ld-ring {
       position: absolute; inset: 0; border-radius: 50%;
@@ -887,7 +892,7 @@ ish <html lang="uz">
 <body>
   <!-- LOADING SCREEN -->
   <div id="loading-screen">
-    <div class="ld-badge"><div class="ld-ring"></div><div class="ld-ring in"></div></div>
+    <div class="ld-badge"><div class="ld-ring"></div><img class="ld-logo" src="./icon-192.png" alt="Light Wars AR" /></div>
     <h1 class="ld-title">Light Wars</h1>
     <div class="ld-sub">AR Laser Tag Party</div>
     <div class="ld-wrap">
@@ -1313,6 +1318,14 @@ ish <html lang="uz">
       <div class="settings-head">
         <h2>SOZLAMALAR</h2>
         <button id="settings-close-btn" class="btn-ghost" type="button" style="padding:5px 11px;">✕</button>
+      </div>
+
+      <div class="set-row" style="flex-wrap:wrap;">
+        <div><label for="set-nick-input">O'yinchi niki</label><small>Reyting va onlayn xonada ko'rinadi</small></div>
+        <div class="set-ctrl">
+          <input id="set-nick-input" type="text" maxlength="18" placeholder="Nik kiriting" style="width:142px;padding:7px 9px;border:1px solid rgba(255,255,255,0.2);background:rgba(8,12,18,0.9);color:#fff;font-size:13px;font-weight:700;outline:none;" />
+          <button id="set-nick-save" class="toggle-btn on" type="button">SAQLASH</button>
+        </div>
       </div>
 
       <div class="set-row">
@@ -3667,6 +3680,8 @@ ish <html lang="uz">
         renderer.setSize(W, H);
       }
       function syncSettingsUI() {
+        const nickEl = document.getElementById("set-nick-input");
+        if (nickEl) nickEl.value = save.name || "Askar";
         const sfxT = document.getElementById("set-sfx-toggle");
         sfxT.classList.toggle("on", settings.sfxOn); sfxT.textContent = settings.sfxOn ? "YONIQ" : "O'CHIQ";
         document.getElementById("set-sfx-vol").value = Math.round(settings.sfxVol * 100);
@@ -3698,6 +3713,31 @@ ish <html lang="uz">
       });
       document.getElementById("settings-close-btn").addEventListener("click", () => {
         audio.click(); settingsOverlay.classList.remove("visible");
+      });
+      function savePlayerNick(rawVal, showMsg) {
+        const clean = String(rawVal || "").trim().slice(0, 18);
+        if (!clean) {
+          if (showMsg) showBanner("NIK BO'SH BO'LMASIN", "Kamida 1 ta harf kiriting");
+          return;
+        }
+        save.name = clean;
+        persist();
+        const nickEl = document.getElementById("set-nick-input");
+        const lobbyNickEl = document.getElementById("player-name-input");
+        if (nickEl) nickEl.value = clean;
+        if (lobbyNickEl) lobbyNickEl.value = clean;
+        if (currentRoom) sendWs({ type: "player_config", name: clean });
+        if (activeScreen === "standings") renderStandings();
+        if (showMsg) { audio.click(); showBanner("NIK SAQLANDI", clean); }
+      }
+      document.getElementById("set-nick-save").addEventListener("click", () => {
+        savePlayerNick(document.getElementById("set-nick-input").value, true);
+      });
+      document.getElementById("set-nick-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); savePlayerNick(e.target.value, true); }
+      });
+      document.getElementById("player-name-input").addEventListener("change", (e) => {
+        savePlayerNick(e.target.value, false);
       });
       document.getElementById("set-sfx-toggle").addEventListener("click", () => {
         settings.sfxOn = !settings.sfxOn; saveSettings(); audio.syncGains(); syncSettingsUI();
@@ -4047,6 +4087,8 @@ ish <html lang="uz">
       glCanvas.addEventListener("pointermove", (e) => { if (isPaused || isEditingHud || (gameMode !== "solo" && gameMode !== "multi") || (gyroEnabled && e.pointerType === "touch")) return; if (e.pointerType === "mouse" || pointerDragging) { const sens = (isZoomed ? 0.42 : 1) * (settings.sens || 1); const dx = e.clientX - lastPX, dy = e.clientY - lastPY; lastPX = e.clientX; lastPY = e.clientY; yaw = normalizeAngle(yaw - dx * 0.0052 * sens); pitch = Math.max(-0.7, Math.min(0.7, pitch - dy * 0.0044 * sens)); swayYaw = Math.max(-0.14, Math.min(0.14, swayYaw + dx * 0.002)); swayPitch = Math.max(-0.1, Math.min(0.1, swayPitch + dy * 0.002)); } });
       window.addEventListener("wheel", (e) => { if (!isPaused && (gameMode === "solo" || gameMode === "multi")) switchSlot((currentSlot + (e.deltaY > 0 ? 1 : -1) + WEAPONS.length) % WEAPONS.length); }, { passive: true });
       window.addEventListener("keydown", (e) => {
+        const tg = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+        if (tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT") return;
         if (e.code === "Escape" || e.code === "KeyP") {
           if (isEditingHud) { closeHudEditor(false); return; }
           if (settingsOverlay.classList.contains("visible")) { settingsOverlay.classList.remove("visible"); return; }
