@@ -2354,6 +2354,11 @@ ish <html lang="uz">
       let backdropMode = "camera";
       let cameraStream = null, cameraActive = false, gyroEnabled = false, baseAlpha = null;
       let arLockedPeer = null, arLockedAlly = false, arLockRatio = 0, arScanTimer = 0;
+      let personModel = null, personModelLoading = false, personModelFailed = false;
+      let arAiStatus = "AI kutmoqda";
+      let arPersons = [];
+      let arDetectBusy = false, arDetectTimer = 0;
+      let arCrosshairPerson = null;
       let yaw = 0, pitch = 0, posX = 0, posZ = 0, swayYaw = 0, swayPitch = 0;
       let inspectYaw = -Math.PI / 2, inspectPitch = 0.08, inspectDragging = false, lastInsX = 0, lastInsY = 0;
       let lastPX = 0, lastPY = 0, pointerDragging = false, joyId = null, joyX = 0, joyY = 0;
@@ -2401,6 +2406,7 @@ ish <html lang="uz">
         if (name === "pass") renderPass();
         if (name === "standings") renderStandings();
         refreshHeader();
+        saveSession();
       }
 
       function refreshHeader() {
@@ -2686,8 +2692,131 @@ ish <html lang="uz">
         return { peer: bestEnemy, ally: false, ratio: bestEnemyRatio };
       }
 
+      function loadExternalScript(src) {
+        return new Promise((resolve, reject) => {
+          if (document.querySelector(`script[src="${src}"]`)) { resolve(); return; }
+          const sc = document.createElement("script");
+          sc.src = src; sc.async = true; sc.crossOrigin = "anonymous";
+          sc.onload = () => resolve();
+          sc.onerror = () => reject(new Error("script load failed"));
+          document.head.appendChild(sc);
+        });
+      }
+      async function ensurePersonModel() {
+        if (personModel) return personModel;
+        if (personModelLoading || personModelFailed) return null;
+        personModelLoading = true;
+        arAiStatus = "AI yuklanmoqda...";
+        try {
+          if (!window.tf) await loadExternalScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js");
+          if (!window.cocoSsd) await loadExternalScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
+          arAiStatus = "AI model ochilmoqda...";
+          personModel = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+          arAiStatus = "AI TAYYOR";
+          personModelLoading = false;
+          showBanner("AI ODAM ANIQLASH TAYYOR", "Kamerani haqiqiy odamga qarating");
+          return personModel;
+        } catch (e) {
+          personModelLoading = false;
+          personModelFailed = true;
+          arAiStatus = "Rang rejimi (oflayn)";
+          return null;
+        }
+      }
+      function mapVideoBoxToScreen(bbox, vw, vh) {
+        const scale = Math.max(W / vw, H / vh);
+        const offX = (W - vw * scale) * 0.5;
+        const offY = (H - vh * scale) * 0.5;
+        return {
+          x: bbox[0] * scale + offX,
+          y: bbox[1] * scale + offY,
+          w: bbox[2] * scale,
+          h: bbox[3] * scale,
+        };
+      }
+      function matchTorsoToPeers(vx, vy, vbW, vbH) {
+        if (!cameraActive || videoEl.readyState < 2 || gameMode !== "multi" || peers.size === 0) {
+          return { peer: null, ally: false, ratio: 0, fallbackEnemy: null };
+        }
+        const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+        const sx = Math.max(0, Math.round(vx + vbW * 0.2));
+        const sy = Math.max(0, Math.round(vy + vbH * 0.2));
+        const sw = Math.max(16, Math.min(vw - sx, Math.round(vbW * 0.6)));
+        const sh = Math.max(16, Math.min(vh - sy, Math.round(vbH * 0.45)));
+        sampleCtx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, 24, 24);
+        const d = sampleCtx.getImageData(0, 0, 24, 24).data;
+        const totalPx = 24 * 24;
+        let bestEnemy = null, bestEnemyScore = 0, bestEnemyRatio = 0;
+        let fallbackEnemy = null, fallbackScore = -1;
+        let bestAlly = null, bestAllyScore = 0;
+        for (const p of peers.values()) {
+          if (!p.alive) continue;
+          const tc = hexToRgb(p.tagColor);
+          let hits = 0, scoreSum = 0;
+          for (let i = 0; i < d.length; i += 4) {
+            const sc = colorMatchScore(d[i], d[i + 1], d[i + 2], tc.r, tc.g, tc.b);
+            if (sc > 0.22) { hits++; scoreSum += sc; }
+          }
+          const ratio = hits / totalPx;
+          const weighted = scoreSum / totalPx;
+          if (isTeammate(p)) {
+            if (ratio >= 0.08 && weighted > bestAllyScore) { bestAllyScore = weighted; bestAlly = p; }
+          } else {
+            if (weighted > fallbackScore) { fallbackScore = weighted; fallbackEnemy = p; }
+            if (ratio >= 0.08 && weighted > bestEnemyScore) { bestEnemyScore = weighted; bestEnemyRatio = ratio; bestEnemy = p; }
+          }
+        }
+        if (bestAlly && bestAllyScore > bestEnemyScore * 1.1) {
+          return { peer: bestAlly, ally: true, ratio: bestAllyScore, fallbackEnemy: null };
+        }
+        return { peer: bestEnemy, ally: false, ratio: bestEnemyRatio, fallbackEnemy };
+      }
+      async function runPersonDetection() {
+        if (!personModel || arDetectBusy || !cameraActive || videoEl.readyState < 2 || !videoEl.videoWidth) return;
+        arDetectBusy = true;
+        try {
+          const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+          const preds = await personModel.detect(videoEl, 6, 0.35);
+          const people = preds.filter((p) => p.class === "person");
+          const cx = W * 0.5, cy = H * 0.5;
+          let foundCross = null;
+          const mapped = people.map((p) => {
+            const s = mapVideoBoxToScreen(p.bbox, vw, vh);
+            const match = matchTorsoToPeers(p.bbox[0], p.bbox[1], p.bbox[2], p.bbox[3]);
+            const pad = 18;
+            const inCross = cx >= s.x - pad && cx <= s.x + s.w + pad && cy >= s.y - pad && cy <= s.y + s.h + pad;
+            const item = {
+              x: s.x, y: s.y, w: s.w, h: s.h,
+              aiScore: p.score || 0.5,
+              peer: match.peer, ally: match.ally, ratio: match.ratio,
+              fallbackEnemy: match.fallbackEnemy,
+              inCross,
+            };
+            if (inCross && (!foundCross || item.aiScore > foundCross.aiScore)) foundCross = item;
+            return item;
+          });
+          arPersons = mapped;
+          arCrosshairPerson = foundCross;
+          arAiStatus = mapped.length ? `AI: ${mapped.length} ODAM` : "AI TAYYOR • 0 ODAM";
+          if (gameMode === "multi") {
+            if (foundCross && foundCross.ally) {
+              arLockedPeer = null; arLockedAlly = true; arLockRatio = foundCross.ratio;
+            } else if (foundCross && (foundCross.peer || foundCross.fallbackEnemy)) {
+              arLockedPeer = foundCross.peer || foundCross.fallbackEnemy;
+              arLockedAlly = false;
+              arLockRatio = foundCross.peer ? foundCross.ratio : foundCross.aiScore;
+            } else {
+              arLockedPeer = null; arLockedAlly = false; arLockRatio = 0;
+            }
+          }
+        } catch (e) {
+        } finally {
+          arDetectBusy = false;
+        }
+      }
+
       async function startCamera() {
-        if (cameraActive) return true;
+        if (cameraActive) { ensurePersonModel(); return true; }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
         try {
           cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
@@ -2695,12 +2824,14 @@ ish <html lang="uz">
           videoEl.classList.add("active"); cameraActive = true;
           document.getElementById("cam-toggle-btn").classList.add("active");
           arenaGroup.visible = false;
+          ensurePersonModel();
           return true;
         } catch (e) { stopCamera(); return false; }
       }
       function stopCamera() {
         if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; }
         videoEl.srcObject = null; videoEl.classList.remove("active"); cameraActive = false;
+        arPersons = []; arCrosshairPerson = null; arLockedPeer = null; arLockedAlly = false;
         document.getElementById("cam-toggle-btn").classList.remove("active");
       }
       function onOrient(e) {
@@ -2812,7 +2943,7 @@ ish <html lang="uz">
           currentRoom.timeLeft = m.timeLeft; currentRoom.unlimited = Boolean(m.unlimited);
           if (m.room) { currentRoom = m.room; syncPeers(m.room); const me = currentRoom.players.find((x) => x.id === myId); if (me) hp = me.hp; }
         } else if (m.type === "match_end") { currentRoom = m.room; endGame(true, m); }
-        else if (m.type === "left") { currentRoom = null; for (const p of peers.values()) scene.remove(p.av.group); peers.clear(); renderLobby(); }
+        else if (m.type === "left") { currentRoom = null; clearMatchSession(); for (const p of peers.values()) scene.remove(p.av.group); peers.clear(); renderLobby(); }
       }
       function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
       function renderLobby() {
@@ -2944,19 +3075,43 @@ ish <html lang="uz">
                   scene.remove(best.mesh.group); drones.splice(drones.indexOf(best), 1);
                 } else audio.hit(crit, false);
               }
+            } else if (cameraActive && backdropMode === "camera" && pel === 0 && arCrosshairPerson) {
+              // Solo/Sinov rejimida kameradagi haqiqiy odamga otganda ham nishon qayd qilinadi
+              hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+              hitTimer = 0.18; hitCrit = true; score += 50;
+              audio.hit(true, false); vibrate(50);
+              spawnShockwave(hitPt, "#ff3b6b", 2.4, 0.3);
+              addFloat(W * 0.5, H * 0.42, `ODAM -${st.dmg} (+50)`, "#ffbe42", 18);
             }
           } else {
             let bestP = null, bestD = Infinity, allyHit = false, src = "virtual";
             const arCamOnly = cameraActive && backdropMode === "camera";
             if (arCamOnly) {
-              // Haqiqiy AR kamera rejimi: soxta 3D odamni emas, kameradagi haqiqiy odamning kiyim rangini tekshiradi
+              // Haqiqiy AR kamera rejimi: avval AI odam aniqlash + kiyim rangi, oflaynda rang bo'yicha zaxira
               if (pel === 0 && videoEl.readyState >= 2) {
-                const det = detectCameraTarget();
-                arLockedPeer = det.peer; arLockedAlly = det.ally; arLockRatio = det.ratio;
-                if (det.ally) allyHit = true;
-                else if (det.peer) {
-                  bestP = det.peer; src = "camera_color";
-                  hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                if (personModel && arCrosshairPerson) {
+                  if (arCrosshairPerson.ally) {
+                    allyHit = true;
+                  } else if (arCrosshairPerson.peer) {
+                    bestP = arCrosshairPerson.peer; src = "ai_person_color";
+                    hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                  } else if (arCrosshairPerson.fallbackEnemy) {
+                    bestP = arCrosshairPerson.fallbackEnemy; src = "ai_person";
+                    hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                  } else {
+                    // Xonada dushman hali ko'rinmasa ham, haqiqiy odamga zarba vizual effektini ko'rsat
+                    hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                    hitTimer = 0.14; audio.hit(false, false); vibrate(35);
+                    addFloat(W * 0.5, H * 0.42, "ODAM URILDI", "#48e5ff", 15);
+                  }
+                } else if (!personModel) {
+                  const det = detectCameraTarget();
+                  arLockedPeer = det.peer; arLockedAlly = det.ally; arLockRatio = det.ratio;
+                  if (det.ally) allyHit = true;
+                  else if (det.peer) {
+                    bestP = det.peer; src = "camera_color";
+                    hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                  }
                 }
               }
               if (allyHit && !bestP && pel === 0) addFloat(W * 0.5, H * 0.42, "DO'ST!", "#34f5a4", 15);
@@ -3033,11 +3188,13 @@ ish <html lang="uz">
         addTimeWrap.classList.remove("show"); pingPill.classList.remove("visible");
         blasterHolder.add(blasterRoot); blasterRoot.scale.setScalar(1.75); blasterRoot.position.set(0, 0, 0);
         audio.setMusicMode("menu");
+        clearMatchSession();
         showScreen("home");
       }
 
       function endGame(isMulti, mr) {
         gameMode = "menu"; isFiring = false; isZoomed = false; isPaused = false; clearDrones();
+        clearMatchSession();
         pauseOverlay.classList.remove("visible"); pauseMainActions.style.display = "flex"; pauseConfirmBox.classList.remove("visible");
         hud.classList.remove("visible"); resultOverlay.classList.add("visible");
         document.getElementById("scope-overlay").classList.remove("active");
@@ -3098,8 +3255,66 @@ ish <html lang="uz">
             fxCtx.beginPath(); fxCtx.moveTo(0, -8); fxCtx.lineTo(6, 5); fxCtx.lineTo(-6, 5); fxCtx.closePath(); fxCtx.fill(); fxCtx.restore();
           }
         }
-        // AR Kamera jonli nishon qidirish (haqiqiy odamning kiyim rangini skanerlash)
-        if (isArCameraMulti()) {
+        // AI haqiqiy odam aniqlash ramkalari (Solo + Multiplayer AR Kamera)
+        if (cameraActive && backdropMode === "camera") {
+          arDetectTimer -= dt;
+          if (personModel && arDetectTimer <= 0) {
+            arDetectTimer = 0.14;
+            runPersonDetection();
+          }
+          // AI holat yozuvi (ekran tepa markazidan biroz pastda)
+          fxCtx.save();
+          fxCtx.font = "bold 10px Bahnschrift,sans-serif"; fxCtx.textAlign = "center";
+          const stBg = arPersons.length > 0 ? "rgba(255,59,107,0.8)" : (personModel ? "rgba(18,132,78,0.78)" : "rgba(15,24,42,0.78)");
+          const pillW = Math.max(132, fxCtx.measureText(arAiStatus).width + 20);
+          fxCtx.fillStyle = stBg;
+          fxCtx.fillRect(cx - pillW * 0.5, 64, pillW, 18);
+          fxCtx.fillStyle = "#fff";
+          fxCtx.fillText(arAiStatus, cx, 77);
+          fxCtx.restore();
+
+          // Har bir topilgan haqiqiy odam atrofiga taktik ramka chizish
+          for (const pr of arPersons) {
+            const boxCol = pr.ally ? "#34f5a4" : (pr.inCross ? "#ff3b6b" : (pr.peer ? "#ff6b6b" : "#48e5ff"));
+            const cLen = Math.max(14, Math.min(28, pr.w * 0.18));
+            fxCtx.save();
+            fxCtx.strokeStyle = boxCol;
+            fxCtx.lineWidth = pr.inCross ? 3.2 : 2.1;
+            fxCtx.beginPath();
+            fxCtx.moveTo(pr.x, pr.y + cLen); fxCtx.lineTo(pr.x, pr.y); fxCtx.lineTo(pr.x + cLen, pr.y);
+            fxCtx.moveTo(pr.x + pr.w - cLen, pr.y); fxCtx.lineTo(pr.x + pr.w, pr.y); fxCtx.lineTo(pr.x + pr.w, pr.y + cLen);
+            fxCtx.moveTo(pr.x, pr.y + pr.h - cLen); fxCtx.lineTo(pr.x, pr.y + pr.h); fxCtx.lineTo(pr.x + cLen, pr.y + pr.h);
+            fxCtx.moveTo(pr.x + pr.w - cLen, pr.y + pr.h); fxCtx.lineTo(pr.x + pr.w, pr.y + pr.h); fxCtx.lineTo(pr.x + pr.w, pr.y + pr.h - cLen);
+            fxCtx.stroke();
+            if (pr.inCross) {
+              fxCtx.fillStyle = pr.ally ? "rgba(52,245,164,0.08)" : "rgba(255,59,107,0.1)";
+              fxCtx.fillRect(pr.x, pr.y, pr.w, pr.h);
+            }
+            const pct = Math.round(pr.aiScore * 100);
+            const label = pr.ally
+              ? `DO'ST: ${pr.peer ? pr.peer.name : ""}`
+              : pr.peer
+                ? `NISHON: ${pr.peer.name}`
+                : (gameMode === "multi" && pr.fallbackEnemy ? `NISHON: ${pr.fallbackEnemy.name}` : `ODAM • ${pct}%`);
+            fxCtx.font = "bold 11px Bahnschrift,sans-serif"; fxCtx.textAlign = "center";
+            const lw = fxCtx.measureText(label).width + 14;
+            const ly = Math.max(92, pr.y - 6);
+            fxCtx.fillStyle = "rgba(0,0,0,0.72)";
+            fxCtx.fillRect(pr.x + pr.w * 0.5 - lw * 0.5, ly - 15, lw, 17);
+            fxCtx.fillStyle = boxCol;
+            fxCtx.fillText(label, pr.x + pr.w * 0.5, ly - 3);
+            if (!pr.ally && pr.peer) {
+              const bw = Math.min(110, Math.max(60, pr.w * 0.6));
+              const bx = pr.x + pr.w * 0.5 - bw * 0.5;
+              fxCtx.fillStyle = "rgba(0,0,0,0.7)"; fxCtx.fillRect(bx, ly + 4, bw, 5);
+              fxCtx.fillStyle = "#ff3b6b"; fxCtx.fillRect(bx + 1, ly + 5, (bw - 2) * Math.max(0, pr.peer.hp / (pr.peer.maxHp || 100)), 3);
+            }
+            fxCtx.restore();
+          }
+        }
+
+        // AR Kamera rang-bo'yicha zaxira ramka (AI yuklanmagan / oflayn bo'lsa)
+        if (isArCameraMulti() && !personModel) {
           arScanTimer -= dt;
           if (arScanTimer <= 0) {
             arScanTimer = 0.09;
@@ -3170,10 +3385,15 @@ ish <html lang="uz">
          ========================= */
       let prev = performance.now();
       let fpsFrames = 0, fpsLast = performance.now();
+      let sessionSaveTimer = 0;
       const fpsPillEl = document.getElementById("fps-pill");
       function loop(now) {
         requestAnimationFrame(loop);
         const dt = Math.min(0.05, Math.max(0.001, (now - prev) / 1000)); prev = now; bgTime += dt;
+        if (gameMode === "solo" || gameMode === "multi") {
+          sessionSaveTimer += dt;
+          if (sessionSaveTimer >= 1.5) { sessionSaveTimer = 0; saveSession(); }
+        }
         if (settings.showFps) {
           fpsFrames++;
           if (now - fpsLast >= 500) {
@@ -3784,27 +4004,178 @@ ish <html lang="uz">
       }
 
       /* =========================
-         BOOT SEQUENCE (~3.6s silliq loading)
+         SESSIYANI SAQLASH VA TIKLASH (chiqib kirganda refresh bo'lmasin)
+         ========================= */
+      const SESSION_KEY = "light_wars_ar_session_v1";
+      let sessionBootReady = false;
+      function loadSession() {
+        try { return JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (e) { return null; }
+      }
+      function saveSession() {
+        if (!sessionBootReady) return;
+        try {
+          const isSoloActive = (gameMode === "solo" || (gameMode === "countdown" && pendingMode === "solo")) && hp > 0;
+          const payload = {
+            ts: Date.now(),
+            activeScreen,
+            pendingLobbyMode,
+            backdropMode,
+            roomCode: (currentRoom && currentRoom.code) ? currentRoom.code : "",
+            inMultiMatch: gameMode === "multi" && Boolean(currentRoom && currentRoom.code),
+            solo: isSoloActive ? {
+              hp, score, wave, kills, streak, posX, posZ, yaw, pitch,
+              currentSlot,
+              slotHeats: slotHeats.slice(),
+              slotOverheat: slotOverheat.slice(),
+              coolCd, flashCd, bombCd,
+              drones: drones.map((d) => ({
+                type: d.type, col: d.col, angle: d.angle, elev: d.elev, dist: d.dist,
+                orbit: d.orbit, bob: d.bob, hp: d.hp, maxHp: d.maxHp,
+                shield: d.shield, maxShield: d.maxShield, radius: d.radius,
+                shootTimer: d.shootTimer, boss: d.boss,
+              })),
+            } : null,
+          };
+          localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+        } catch (e) {}
+      }
+      function clearMatchSession() {
+        try {
+          const s = loadSession() || {};
+          s.solo = null;
+          s.roomCode = "";
+          s.inMultiMatch = false;
+          s.ts = Date.now();
+          localStorage.setItem(SESSION_KEY, JSON.stringify(s));
+        } catch (e) {}
+      }
+      async function restoreSoloSession(solo) {
+        pendingMode = "solo";
+        appShell.classList.remove("visible");
+        menuBackdrop.style.display = "none";
+        resultOverlay.classList.remove("visible");
+        hud.classList.add("visible");
+        if (backdropMode === "camera") { if (!(await startCamera())) backdropMode = "virtual"; } else stopCamera();
+        arenaGroup.visible = !(cameraActive && backdropMode === "camera");
+        blasterHolder.visible = true;
+        fpHolder.add(blasterRoot); blasterRoot.scale.setScalar(0.95);
+        blasterRoot.position.set(0.42, -0.34, -0.62); blasterRoot.rotation.set(0.02, 0.06, 0);
+        hp = Math.max(1, solo.hp || 100);
+        score = solo.score || 0; wave = Math.max(1, solo.wave || 1);
+        kills = solo.kills || 0; streak = solo.streak || 0;
+        posX = solo.posX || 0; posZ = solo.posZ || 0;
+        yaw = solo.yaw || 0; pitch = solo.pitch || 0;
+        currentSlot = Math.max(0, Math.min(WEAPONS.length - 1, solo.currentSlot || 0));
+        if (Array.isArray(solo.slotHeats)) solo.slotHeats.forEach((v, i) => { if (i < slotHeats.length) slotHeats[i] = v; });
+        if (Array.isArray(solo.slotOverheat)) solo.slotOverheat.forEach((v, i) => { if (i < slotOverheat.length) slotOverheat[i] = Boolean(v); });
+        coolCd = solo.coolCd || 0; flashCd = solo.flashCd || 0; bombCd = solo.bombCd || 0;
+        isZoomed = false; currentFov = 56; camera.fov = 56; camera.updateProjectionMatrix();
+        movePad.classList.toggle("visible", isTouch && arenaGroup.visible);
+        clearDrones();
+        if (Array.isArray(solo.drones) && solo.drones.length > 0) {
+          for (const sd of solo.drones) {
+            const m = createDroneMesh(sd.type || "scout", sd.col || 0xff3b6b);
+            scene.add(m.group);
+            drones.push({
+              type: sd.type || "scout", col: sd.col || 0xff3b6b, mesh: m,
+              angle: sd.angle || 0, elev: sd.elev || 0, dist: sd.dist || 14,
+              orbit: sd.orbit || 0.3, bob: sd.bob || 0,
+              hp: sd.hp || 50, maxHp: sd.maxHp || 50,
+              shield: sd.shield || 0, maxShield: sd.maxShield || 0,
+              radius: sd.radius || 1.4, shootTimer: sd.shootTimer || 2.5,
+              hurt: 0, stun: 0, boss: Boolean(sd.boss),
+            });
+          }
+        } else {
+          spawnWave(wave);
+        }
+        gameMode = "solo";
+        buildBlaster(); refreshHeader();
+        openPause();
+        showBanner("O'YIN TIKLANDI", `To'lqin ${wave} • HP ${Math.round(hp)}`);
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          isFiring = false; fireBtn.classList.remove("pressed");
+          saveSession();
+          if (gameMode === "solo" && !isPaused) openPause();
+        } else {
+          if (backdropMode === "camera" && (gameMode === "solo" || gameMode === "multi") && !cameraActive) {
+            startCamera().then((ok) => { if (ok) arenaGroup.visible = false; });
+          } else if (cameraStream) {
+            const live = cameraStream.getVideoTracks().some((t) => t.readyState === "live");
+            if (!live && backdropMode === "camera" && (gameMode === "solo" || gameMode === "multi")) {
+              stopCamera();
+              startCamera().then((ok) => { if (ok) arenaGroup.visible = false; });
+            }
+          }
+        }
+      });
+      window.addEventListener("pagehide", saveSession);
+      window.addEventListener("beforeunload", saveSession);
+
+      /* =========================
+         BOOT SEQUENCE (~3.6s silliq loading / tez tiklash)
          ========================= */
       refreshHeader();
       requestAnimationFrame(loop);
 
-      const bootSteps = [
-        [350,  28, "3D dvigatel va shaderlar yuklanmoqda..."],
-        [950,  46, "Qurol modellari (50 ta) tayyorlanmoqda..."],
-        [1650, 64, "Teksturalar va CQB arena qurilmoqda..."],
-        [2350, 82, "Ovoz va jangavor musiqa ulanmoqda..."],
-        [3000, 95, "Multiplayer tizimi tayyorlanmoqda..."],
-        [3450, 100, "TAYYOR!"],
-      ];
-      bootSteps.forEach(([ms, pct, txt]) => {
-        setTimeout(() => setLoader(pct, txt), ms);
-      });
-      setTimeout(() => {
-        loaderScreen.classList.add("done");
-        appShell.classList.add("visible");
-        showScreen("home");
-      }, 3750);
+      const savedSession = loadSession();
+      const sessionAge = savedSession && savedSession.ts ? (Date.now() - savedSession.ts) : Infinity;
+      const canRestoreSolo = Boolean(savedSession && savedSession.solo && savedSession.solo.hp > 0 && sessionAge < 12 * 3600 * 1000);
+      const canRestoreRoom = Boolean(savedSession && savedSession.roomCode && sessionAge < 2 * 3600 * 1000);
+      const validScreens = new Set(["home", "modes", "blasters", "pass", "standings", "store", "lobby"]);
+
+      if (savedSession && (savedSession.backdropMode === "camera" || savedSession.backdropMode === "virtual")) {
+        backdropMode = savedSession.backdropMode;
+        document.getElementById("bm-camera").classList.toggle("active", backdropMode === "camera");
+        document.getElementById("bm-virtual").classList.toggle("active", backdropMode === "virtual");
+      }
+
+      if (canRestoreSolo || canRestoreRoom || (savedSession && savedSession.activeScreen && savedSession.activeScreen !== "home" && validScreens.has(savedSession.activeScreen) && sessionAge < 12 * 3600 * 1000)) {
+        setLoader(85, "Saqlangan o'yin tiklanmoqda...");
+        setTimeout(() => {
+          setLoader(100, "TAYYOR!");
+          loaderScreen.classList.add("done");
+          sessionBootReady = true;
+          if (canRestoreSolo) {
+            restoreSoloSession(savedSession.solo);
+          } else if (canRestoreRoom) {
+            pendingLobbyMode = savedSession.pendingLobbyMode || "team";
+            document.getElementById("lobby-mode-pill").textContent = pendingLobbyMode === "ffa" ? "FREE FOR ALL" : "TEAMS";
+            document.getElementById("player-name-input").value = save.name;
+            appShell.classList.add("visible");
+            showScreen("lobby");
+            connectWs(() => {
+              sendWs({ type: "room_join", code: savedSession.roomCode, name: save.name, tagColor: save.tagColor, beamColor: getStats().beamColor });
+            });
+            showBanner("XONAGA QAYTILMOQDA", savedSession.roomCode);
+          } else {
+            pendingLobbyMode = savedSession.pendingLobbyMode || "team";
+            appShell.classList.add("visible");
+            showScreen(savedSession.activeScreen);
+          }
+        }, 420);
+      } else {
+        const bootSteps = [
+          [350,  28, "3D dvigatel va shaderlar yuklanmoqda..."],
+          [950,  46, "Qurol modellari (50 ta) tayyorlanmoqda..."],
+          [1650, 64, "Teksturalar va CQB arena qurilmoqda..."],
+          [2350, 82, "Ovoz va jangavor musiqa ulanmoqda..."],
+          [3000, 95, "Multiplayer tizimi tayyorlanmoqda..."],
+          [3450, 100, "TAYYOR!"],
+        ];
+        bootSteps.forEach(([ms, pct, txt]) => {
+          setTimeout(() => setLoader(pct, txt), ms);
+        });
+        setTimeout(() => {
+          loaderScreen.classList.add("done");
+          appShell.classList.add("visible");
+          sessionBootReady = true;
+          showScreen("home");
+        }, 3750);
+      }
     })();
   </script>
 </body>
