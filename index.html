@@ -1058,8 +1058,8 @@ ish <html lang="uz">
       </div>
 
       <div class="backdrop-toggle-bar">
-        <button id="bm-virtual" class="bmode-btn active" type="button"><span>3D Kiber-Arena</span></button>
-        <button id="bm-camera" class="bmode-btn" type="button"><span>Jonli AR Kamera</span></button>
+        <button id="bm-virtual" class="bmode-btn" type="button"><span>3D Kiber-Arena</span></button>
+        <button id="bm-camera" class="bmode-btn active" type="button"><span>Jonli AR Kamera</span></button>
       </div>
     </section>
 
@@ -2351,8 +2351,9 @@ ish <html lang="uz">
       const fireBtn = document.getElementById("fire-btn");
 
       let gameMode = "menu"; // "menu" | "countdown" | "solo" | "multi"
-      let backdropMode = "virtual";
+      let backdropMode = "camera";
       let cameraStream = null, cameraActive = false, gyroEnabled = false, baseAlpha = null;
+      let arLockedPeer = null, arLockedAlly = false, arLockRatio = 0, arScanTimer = 0;
       let yaw = 0, pitch = 0, posX = 0, posZ = 0, swayYaw = 0, swayPitch = 0;
       let inspectYaw = -Math.PI / 2, inspectPitch = 0.08, inspectDragging = false, lastInsX = 0, lastInsY = 0;
       let lastPX = 0, lastPY = 0, pointerDragging = false, joyId = null, joyX = 0, joyY = 0;
@@ -2615,6 +2616,76 @@ ish <html lang="uz">
       /* =========================
          AR KAMERA & GIROSKOP
          ========================= */
+      function isArCameraMulti() {
+        return gameMode === "multi" && cameraActive && backdropMode === "camera";
+      }
+      function rgbToHsv(r, g, b) {
+        r /= 255; g /= 255; b /= 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+        let h = 0;
+        if (d !== 0) {
+          if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+          else if (max === g) h = ((b - r) / d + 2) / 6;
+          else h = ((r - g) / d + 4) / 6;
+        }
+        return { h: h * 360, s: max === 0 ? 0 : d / max, v: max };
+      }
+      function hexToRgb(hex) {
+        const n = parseInt(String(hex || "#00b4ff").replace("#", ""), 16);
+        return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+      }
+      function colorMatchScore(pr, pg, pb, tr, tg, tb) {
+        const t = rgbToHsv(tr, tg, tb);
+        const p = rgbToHsv(pr, pg, pb);
+        if (t.s >= 0.26) {
+          if (p.s < 0.18 || p.v < 0.11) return 0;
+          let dh = Math.abs(p.h - t.h);
+          if (dh > 180) dh = 360 - dh;
+          if (dh > 34) return 0;
+          const ds = Math.abs(p.s - t.s);
+          const dv = Math.abs(p.v - t.v);
+          if (dv > 0.68) return 0;
+          return Math.max(0, 1 - (dh / 34) * 0.65 - ds * 0.2 - dv * 0.15);
+        }
+        const diff = Math.hypot(pr - tr, pg - tg, pb - tb);
+        return diff < 68 ? Math.max(0, 1 - diff / 68) : 0;
+      }
+      function detectCameraTarget() {
+        if (!cameraActive || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+          return { peer: null, ally: false, ratio: 0 };
+        }
+        const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+        const box = Math.max(48, Math.round(Math.min(vw, vh) * 0.24));
+        const sx = Math.max(0, Math.round((vw - box) * 0.5));
+        const sy = Math.max(0, Math.round((vh - box) * 0.5));
+        sampleCtx.drawImage(videoEl, sx, sy, box, box, 0, 0, 24, 24);
+        const d = sampleCtx.getImageData(0, 0, 24, 24).data;
+        const totalPx = 24 * 24;
+        let bestEnemy = null, bestEnemyScore = 0, bestEnemyRatio = 0;
+        let bestAllyScore = 0;
+        for (const p of peers.values()) {
+          if (!p.alive) continue;
+          const tc = hexToRgb(p.tagColor);
+          let hits = 0, scoreSum = 0;
+          for (let i = 0; i < d.length; i += 4) {
+            const sc = colorMatchScore(d[i], d[i + 1], d[i + 2], tc.r, tc.g, tc.b);
+            if (sc > 0.25) { hits++; scoreSum += sc; }
+          }
+          const ratio = hits / totalPx;
+          if (ratio < 0.14) continue;
+          const weighted = scoreSum / totalPx;
+          if (isTeammate(p)) {
+            if (weighted > bestAllyScore) bestAllyScore = weighted;
+          } else if (weighted > bestEnemyScore) {
+            bestEnemyScore = weighted; bestEnemyRatio = ratio; bestEnemy = p;
+          }
+        }
+        if (bestAllyScore > bestEnemyScore && bestAllyScore > 0.1) {
+          return { peer: null, ally: true, ratio: bestAllyScore };
+        }
+        return { peer: bestEnemy, ally: false, ratio: bestEnemyRatio };
+      }
+
       async function startCamera() {
         if (cameraActive) return true;
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
@@ -2699,7 +2770,7 @@ ish <html lang="uz">
           let peer = peers.get(p.id);
           if (!peer) { const av = createAvatarMesh(p.tagColor); scene.add(av.group); peer = { id: p.id, av, x: p.x, z: p.z, yaw: p.yaw, pitch: p.pitch }; peers.set(p.id, peer); }
           Object.assign(peer, { name: p.name, team: p.team, tagColor: p.tagColor, beamColor: p.beamColor, hp: p.hp, maxHp: p.maxHp || 100, alive: p.alive });
-          peer.av.glow.color.set(p.tagColor); peer.av.group.visible = p.alive && gameMode === "multi";
+          peer.av.glow.color.set(p.tagColor); peer.av.group.visible = p.alive && gameMode === "multi" && !(cameraActive && backdropMode === "camera");
         }
         for (const [id, peer] of peers.entries()) if (!keep.has(id)) { scene.remove(peer.av.group); peers.delete(id); }
       }
@@ -2876,30 +2947,37 @@ ish <html lang="uz">
             }
           } else {
             let bestP = null, bestD = Infinity, allyHit = false, src = "virtual";
-            for (const p of peers.values()) {
-              if (!p.alive) continue;
-              const pt = new THREE.Vector3();
-              if (raycaster.ray.intersectSphere(new THREE.Sphere(p.av.group.position.clone().add(new THREE.Vector3(0, 0.2, 0)), 1.3), pt)) {
-                if (isTeammate(p)) { allyHit = true; continue; }
-                const dist = raycaster.ray.origin.distanceTo(pt); if (dist < bestD) { bestD = dist; bestP = p; hitPt = pt; }
+            const arCamOnly = cameraActive && backdropMode === "camera";
+            if (arCamOnly) {
+              // Haqiqiy AR kamera rejimi: soxta 3D odamni emas, kameradagi haqiqiy odamning kiyim rangini tekshiradi
+              if (pel === 0 && videoEl.readyState >= 2) {
+                const det = detectCameraTarget();
+                arLockedPeer = det.peer; arLockedAlly = det.ally; arLockRatio = det.ratio;
+                if (det.ally) allyHit = true;
+                else if (det.peer) {
+                  bestP = det.peer; src = "camera_color";
+                  hitPt = camera.position.clone().addScaledVector(raycaster.ray.direction, 10);
+                }
               }
-            }
-            if (allyHit && !bestP && pel === 0) addFloat(W * 0.5, H * 0.42, "DO'ST!", "#34f5a4", 15);
-            if (!bestP && cameraActive && pel === 0 && videoEl.readyState >= 2) {
-              sampleCtx.drawImage(videoEl, videoEl.videoWidth * 0.5 - 32, videoEl.videoHeight * 0.5 - 32, 64, 64, 0, 0, 24, 24);
-              const d = sampleCtx.getImageData(0, 0, 24, 24).data;
-              let r = 0, g = 0, b = 0, c = 0; for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; c++; }
-              r /= c; g /= c; b /= c;
-              let minDiff = 85;
+              if (allyHit && !bestP && pel === 0) addFloat(W * 0.5, H * 0.42, "DO'ST!", "#34f5a4", 15);
+            } else {
               for (const p of peers.values()) {
-                if (!p.alive || isTeammate(p)) continue;
-                const n = parseInt(p.tagColor.replace("#", ""), 16);
-                const diff = Math.hypot(r - ((n >> 16) & 255), g - ((n >> 8) & 255), b - (n & 255));
-                if (diff < minDiff) { minDiff = diff; bestP = p; src = "camera_color"; }
+                if (!p.alive) continue;
+                const pt = new THREE.Vector3();
+                if (raycaster.ray.intersectSphere(new THREE.Sphere(p.av.group.position.clone().add(new THREE.Vector3(0, 0.2, 0)), 1.3), pt)) {
+                  if (isTeammate(p)) { allyHit = true; continue; }
+                  const dist = raycaster.ray.origin.distanceTo(pt); if (dist < bestD) { bestD = dist; bestP = p; hitPt = pt; }
+                }
               }
+              if (allyHit && !bestP && pel === 0) addFloat(W * 0.5, H * 0.42, "DO'ST!", "#34f5a4", 15);
             }
             if (bestP) {
               hitTimer = 0.16; audio.hit(false, false); spawnShockwave(hitPt, bestP.tagColor, 2.2, 0.26);
+              if (arCamOnly) {
+                const scrX = W * 0.5, scrY = H * 0.42;
+                addFloat(scrX, scrY, `${bestP.name} -${st.dmg}`, "#ffbe42", 16);
+                vibrate(45);
+              }
               sendWs({ type: "shot_hit", targetId: bestP.id, damage: st.dmg, source: src });
             }
           }
@@ -2997,7 +3075,7 @@ ish <html lang="uz">
         if (gameMode !== "solo" && gameMode !== "multi") return;
         const cx = W * 0.5, cy = H * 0.5, st = getStats(), over = slotOverheat[currentSlot];
         const col = over ? "#ff3b6b" : (settings.xhairColor && settings.xhairColor !== "auto" ? settings.xhairColor : st.beamColor);
-        const targets = gameMode === "solo" ? drones : Array.from(peers.values()).filter((p) => p.alive);
+        const targets = gameMode === "solo" ? drones : (isArCameraMulti() ? [] : Array.from(peers.values()).filter((p) => p.alive));
         for (const t of targets) {
           const wp = gameMode === "solo" ? t.mesh.group.position.clone() : t.av.group.position.clone().add(new THREE.Vector3(0, 1.5, 0));
           const scr = project(wp.clone().add(new THREE.Vector3(0, gameMode === "solo" ? (t.boss ? 3 : 1.5) : 0.4, 0)));
@@ -3019,6 +3097,41 @@ ish <html lang="uz">
             fxCtx.save(); fxCtx.translate(ex, ey); fxCtx.rotate(rel); fxCtx.fillStyle = "#ff3b6b";
             fxCtx.beginPath(); fxCtx.moveTo(0, -8); fxCtx.lineTo(6, 5); fxCtx.lineTo(-6, 5); fxCtx.closePath(); fxCtx.fill(); fxCtx.restore();
           }
+        }
+        // AR Kamera jonli nishon qidirish (haqiqiy odamning kiyim rangini skanerlash)
+        if (isArCameraMulti()) {
+          arScanTimer -= dt;
+          if (arScanTimer <= 0) {
+            arScanTimer = 0.09;
+            const det = detectCameraTarget();
+            arLockedPeer = det.peer; arLockedAlly = det.ally; arLockRatio = det.ratio;
+          }
+          const boxPx = Math.round(Math.min(W, H) * 0.22);
+          const lockedCol = arLockedAlly ? "#34f5a4" : (arLockedPeer ? "#ff3b6b" : "rgba(72,229,255,0.45)");
+          fxCtx.save();
+          fxCtx.strokeStyle = lockedCol; fxCtx.lineWidth = (arLockedPeer || arLockedAlly) ? 2.6 : 1.4;
+          const x0 = cx - boxPx * 0.5, y0 = cy - boxPx * 0.5, cLen = 18;
+          fxCtx.beginPath();
+          fxCtx.moveTo(x0, y0 + cLen); fxCtx.lineTo(x0, y0); fxCtx.lineTo(x0 + cLen, y0);
+          fxCtx.moveTo(x0 + boxPx - cLen, y0); fxCtx.lineTo(x0 + boxPx, y0); fxCtx.lineTo(x0 + boxPx, y0 + cLen);
+          fxCtx.moveTo(x0, y0 + boxPx - cLen); fxCtx.lineTo(x0, y0 + boxPx); fxCtx.lineTo(x0 + cLen, y0 + boxPx);
+          fxCtx.moveTo(x0 + boxPx - cLen, y0 + boxPx); fxCtx.lineTo(x0 + boxPx, y0 + boxPx); fxCtx.lineTo(x0 + boxPx, y0 + boxPx - cLen);
+          fxCtx.stroke();
+          fxCtx.font = "bold 11px Bahnschrift,sans-serif"; fxCtx.textAlign = "center";
+          if (arLockedAlly) {
+            fxCtx.fillStyle = "#34f5a4";
+            fxCtx.fillText("DO'ST (OTILMAYDI)", cx, y0 - 8);
+          } else if (arLockedPeer) {
+            fxCtx.fillStyle = "#ff3b6b";
+            fxCtx.fillText(`NISHON: ${arLockedPeer.name} (${Math.round(arLockRatio * 100)}%)`, cx, y0 - 18);
+            const bw = 96;
+            fxCtx.fillStyle = "rgba(0,0,0,0.68)"; fxCtx.fillRect(cx - bw * 0.5, y0 - 12, bw, 6);
+            fxCtx.fillStyle = "#ff3b6b"; fxCtx.fillRect(cx - bw * 0.5 + 1, y0 - 11, (bw - 2) * Math.max(0, arLockedPeer.hp / (arLockedPeer.maxHp || 100)), 4);
+          } else {
+            fxCtx.fillStyle = "rgba(255,255,255,0.72)";
+            fxCtx.fillText("AR KAMERA • ODAMNING KIYIMINI NISHONGA OLING", cx, y0 - 8);
+          }
+          fxCtx.restore();
         }
         // Crosshair
         const sp = 7 + crossSpread;
@@ -3165,7 +3278,12 @@ ish <html lang="uz">
               else { waveDelay -= dt; if (waveDelay <= 0) { wave += 1; spawnWave(wave); } }
             }
           } else {
-            for (const p of peers.values()) { p.av.group.position.lerp(new THREE.Vector3(p.x, -0.5, p.z), Math.min(1, dt * 8)); p.av.group.rotation.y = p.yaw; p.av.group.visible = p.alive; }
+            const arCamOnly = cameraActive && backdropMode === "camera";
+            for (const p of peers.values()) {
+              p.av.group.position.lerp(new THREE.Vector3(p.x, -0.5, p.z), Math.min(1, dt * 8));
+              p.av.group.rotation.y = p.yaw;
+              p.av.group.visible = p.alive && !arCamOnly;
+            }
             stateSendTimer -= dt; if (stateSendTimer <= 0) { stateSendTimer = 0.09; sendWs({ type: "player_state", yaw, pitch, x: posX, z: posZ, firing: isFiring }); }
           }
 
@@ -3595,7 +3713,26 @@ ish <html lang="uz">
       });
 
       // In-game controls
-      document.getElementById("cam-toggle-btn").addEventListener("click", async () => { if (cameraActive) { backdropMode = "virtual"; stopCamera(); arenaGroup.visible = true; } else { backdropMode = "camera"; if (!(await startCamera())) backdropMode = "virtual"; } });
+      document.getElementById("cam-toggle-btn").addEventListener("click", async () => {
+        if (cameraActive) {
+          backdropMode = "virtual"; stopCamera(); arenaGroup.visible = true;
+          arLockedPeer = null; arLockedAlly = false;
+          movePad.classList.toggle("visible", isTouch && gameMode !== "menu");
+          for (const p of peers.values()) p.av.group.visible = p.alive && gameMode === "multi";
+          showBanner("3D KIBER-ARENA", "Virtual raqiblar yoqildi");
+        } else {
+          backdropMode = "camera";
+          if (await startCamera()) {
+            arenaGroup.visible = false;
+            movePad.classList.remove("visible");
+            for (const p of peers.values()) p.av.group.visible = false;
+            showBanner("JONLI AR KAMERA", "Haqiqiy odamning kiyim rangiga qarating");
+          } else {
+            backdropMode = "virtual"; arenaGroup.visible = true;
+            showBanner("KAMERA OCHILMADI", "Ruxsat bering yoki 3D rejimda o'ynang");
+          }
+        }
+      });
       document.getElementById("gyro-btn").addEventListener("click", toggleGyro);
       document.getElementById("exit-btn").addEventListener("click", () => { if (isPaused) closePause(); else openPause(); });
       document.getElementById("reload-btn").addEventListener("click", () => { if (!isPaused && !slotOverheat[currentSlot]) { slotHeats[currentSlot] = Math.max(0, slotHeats[currentSlot] - 40); audio.cool(); } });
